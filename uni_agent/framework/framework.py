@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
+import json
 import logging
+import os
 import random
 from dataclasses import dataclass, replace
 from functools import partial
+from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
+import numpy as np
 import ray
 import torch
 from omegaconf import OmegaConf
@@ -15,6 +21,7 @@ from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorData, NonTensorStack
 
 from uni_agent.gateway.session import SessionHandle, Trajectory
+from uni_agent.logging import LogContext, sample_logging
 from verl.tools.tool_registry import initialize_tools_from_config
 from verl.utils import tensordict_utils as tu
 from verl.utils.import_utils import load_class_from_fqn
@@ -46,6 +53,7 @@ class _RunnerConfig:
     runner_kwargs: dict[str, object]
     dispatch_mode: str
     max_concurrent_sessions: int
+    trajectory_selection: str = "all"
 
     def __post_init__(self) -> None:
         if not self.runner_fqn:
@@ -54,6 +62,8 @@ class _RunnerConfig:
             raise ValueError(f"Unknown dispatch mode: {self.dispatch_mode}")
         if self.max_concurrent_sessions < 0:
             raise ValueError(f"max_concurrent_sessions must be non-negative, got {self.max_concurrent_sessions}")
+        if self.trajectory_selection not in {"all", "longest"}:
+            raise ValueError(f"Unknown trajectory selection: {self.trajectory_selection}. Expected 'all' or 'longest'")
 
     @classmethod
     def from_config(cls, runner_name: object, runner_cfg) -> _RunnerConfig:
@@ -71,12 +81,14 @@ class _RunnerConfig:
             runner_kwargs["tool_config"] = tool_config
         dispatch_mode = str(runner_cfg.get("dispatch_mode", "inline_async"))
         max_concurrent_sessions = int(runner_cfg.get("max_concurrent_sessions", 0) or 0)
+        trajectory_selection = str(runner_cfg.get("trajectory_selection", "all"))
         try:
             return cls(
                 runner_fqn="" if runner_fqn is None else str(runner_fqn),
                 runner_kwargs=runner_kwargs,
                 dispatch_mode=dispatch_mode,
                 max_concurrent_sessions=max_concurrent_sessions,
+                trajectory_selection=trajectory_selection,
             )
         except ValueError as exc:
             raise ValueError(f"agent_runners.{runner_name}: {exc}") from exc
@@ -91,6 +103,12 @@ def _materialize_runner(runner_fqn: str, runner_kwargs: dict[str, object]):
     return runner
 
 
+def _log_scope(log_context: LogContext | None):
+    if log_context is None:
+        return contextlib.nullcontext()
+    return sample_logging.from_context(log_context)
+
+
 @ray.remote
 def _run_agent_runner_ray_task(
     *,
@@ -100,24 +118,56 @@ def _run_agent_runner_ray_task(
     session: SessionHandle,
     sample_index: int,
     tools_kwargs: object | None,
+    log_context: LogContext | None,
 ) -> None:
     """Run only the user runner in Ray; parent owns session lifecycle outputs."""
     runner = _materialize_runner(runner_fqn, runner_kwargs)
-    asyncio.run(
-        runner(
-            raw_prompt=raw_prompt,
-            session=session,
-            sample_index=sample_index,
-            **({"tools_kwargs": tools_kwargs} if tools_kwargs is not None else {}),
+    with _log_scope(log_context):
+        asyncio.run(
+            runner(
+                raw_prompt=raw_prompt,
+                session=session,
+                sample_index=sample_index,
+                **({"tools_kwargs": tools_kwargs} if tools_kwargs is not None else {}),
+            )
         )
-    )
 
 
 def _short_failure_reason(error: BaseException) -> str:
     message = str(error)
     if not message:
         message = error.__class__.__name__
-    return message[:512]
+    return f"{error.__class__.__name__}:{message}"[:512]
+
+
+def _select_session_trajectories(
+    session_id: str,
+    trajectories: list[Trajectory],
+    selection: str,
+) -> list[Trajectory]:
+    """Apply the runner's trajectory-retention policy before scoring and TQ writes."""
+    if selection == "all" or len(trajectories) <= 1:
+        return trajectories
+
+    index, trajectory = max(
+        enumerate(trajectories),
+        key=lambda item: (
+            sum(item[1].response_mask),
+            len(item[1].response_ids),
+            item[1].num_turns,
+            item[0],
+        ),
+    )
+    logger.info(
+        "session %s: selected longest trajectory index=%s model_tokens=%s response_tokens=%s turns=%s candidates=%s",
+        session_id,
+        index,
+        sum(trajectory.response_mask),
+        len(trajectory.response_ids),
+        trajectory.num_turns,
+        len(trajectories),
+    )
+    return [trajectory]
 
 
 _TQ_NESTED_SEQUENCE_FIELDS = {
@@ -129,13 +179,49 @@ _TQ_NESTED_SEQUENCE_FIELDS = {
     "attention_mask",
     "position_ids",
     "rollout_log_probs",
+    "routed_experts",
     "rm_scores",
     "teacher_logprobs",
     "teacher_ids",
 }
 
 
+def _json_default(obj: object) -> object:
+    """Best-effort JSON coercion for reward/extra fields (numpy scalars, tensors, sets)."""
+    if isinstance(obj, set | frozenset):
+        return list(obj)
+    for attr in ("item", "tolist"):  # numpy scalar / 0-d tensor, then ndarray / tensor
+        fn = getattr(obj, attr, None)
+        if callable(fn):
+            try:
+                return fn()
+            except Exception:
+                pass
+    return str(obj)
+
+
+def _align_routed_experts(source: object, seq_len: int) -> torch.Tensor | None:
+    """Return R3 routing as ``[seq_len, layers, topk]`` aligned to input_ids."""
+    experts = torch.as_tensor(source, device="cpu")
+    if experts.dim() != 3:
+        return None
+    out = torch.zeros((seq_len, experts.shape[1], experts.shape[2]), dtype=experts.dtype)
+    covered = min(experts.shape[0], seq_len)
+    if covered > 0:
+        out[:covered] = experts[:covered]
+    return out
+
+
 def _list_of_tq_fields_to_tensordict(fields: list[dict[str, object]]) -> TensorDict:
+    # Optional per-sample fields (e.g. routed_experts) can be missing on degenerate
+    # trajectories; drop any column not present on every sample so the stacker never
+    # KeyErrors on a partially-present key (list_of_dict_to_tensordict keys off row 0).
+    if fields:
+        shared_keys = set(fields[0]).intersection(*(set(f) for f in fields[1:]))
+        for f in fields:
+            for key in list(f):
+                if key not in shared_keys:
+                    f.pop(key, None)
     td = tu.list_of_dict_to_tensordict(fields)
     for key in _TQ_NESTED_SEQUENCE_FIELDS:
         if key not in fields[0]:
@@ -143,7 +229,12 @@ def _list_of_tq_fields_to_tensordict(fields: list[dict[str, object]]) -> TensorD
         values = [field[key] for field in fields]
         if not all(isinstance(value, torch.Tensor) for value in values):
             continue
-        ragged_idx = 2 if key == "position_ids" and values[0].dim() == 2 else None
+        if key == "routed_experts":
+            ragged_idx = 1  # [seq, layers, topk]: ragged on the sequence dim
+        elif key == "position_ids" and values[0].dim() == 2:
+            ragged_idx = 2
+        else:
+            ragged_idx = None
         td[key] = tu.nested_tensor_from_tensor_list(values, ragged_idx=ragged_idx)
     return td
 
@@ -154,11 +245,8 @@ def _trajectory_to_reward_dataproto(trajectory, sample_fields):
     Field shape matches AgentLoopWorker._compute_score
     (verl/experimental/agent_loop/agent_loop.py:753-772). Only fields actually
     consumed by NaiveRewardManager.run_single / RewardLoopWorker dispatch are
-    populated; tool_extra_fields / num_turns are passed via non_tensor_batch
-    for parity.
+    populated; ``__num_turns__`` rides in non_tensor_batch for parity.
     """
-    import numpy as np
-
     from verl.protocol import DataProto
 
     prompt_ids = torch.tensor(trajectory.prompt_ids, dtype=torch.long).unsqueeze(0)
@@ -191,11 +279,11 @@ class OpenAICompatibleAgentFramework(AgentFramework):
     Each sample in the batch is run as an independent session: the agent
     communicates with the Gateway via standard ``/v1/chat/completions``
     requests, and the Gateway collects token-level trajectories.  After
-    finalization, ``_score_trajectories`` dispatches the session's final
-    trajectory to a RewardLoopWorker and broadcasts the score back to all
-    trajectories in the session (matching
-    ``AgentLoopWorkerTQ._agent_loop_postprocess``); the framework then writes
-    them to the TransferQueue schema consumed by sync training.
+    finalization, scoring prefers the reward the runner posted to the session
+    (``_score_from_reward_info``); otherwise, if a RewardLoopWorker is configured,
+    ``_score_trajectories`` scores the final trajectory and broadcasts the score to all
+    trajectories in the session (matching ``AgentLoopWorkerTQ._agent_loop_postprocess``).
+    The framework then writes them to the TransferQueue schema consumed by sync training.
     """
 
     def __init__(
@@ -206,6 +294,8 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         reward_loop_worker_handles=None,
         processor=None,
         rollout_config=None,
+        log_dir: str | None = None,
+        mask_unfinished_episode: bool = False,
     ):
         self.gateway_manager = gateway_manager
         self.runner_registry = runner_registry
@@ -221,6 +311,8 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         self._rollout_config = rollout_config
         self._runner_semaphores: dict[str, asyncio.Semaphore] = {}
         self._semaphore_loop: asyncio.AbstractEventLoop | None = None
+        self._log_dir = log_dir
+        self._mask_unfinished_episode = mask_unfinished_episode
 
     @classmethod
     def from_config(
@@ -241,24 +333,65 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         for runner_name, runner_cfg in agent_runners_cfg.items():
             runner_registry[str(runner_name)] = _RunnerConfig.from_config(runner_name, runner_cfg)
 
+        if "log_dir" in af_cfg:
+            configured_log_dir = af_cfg.get("log_dir")
+            log_dir = str(configured_log_dir) if configured_log_dir else None
+        else:
+            log_dir = os.environ.get("UNI_AGENT_LOG_DIR") or "/tmp/uni_agent_logs"
+
+        if not bool(af_cfg.get("use_reward_loop_worker", True)):
+            reward_loop_worker_handles = None
+
+        mask_unfinished_episode = af_cfg.get("mask_unfinished_episode", False)
+        if type(mask_unfinished_episode) is not bool:
+            raise ValueError("actor_rollout_ref.rollout.custom.agent_framework.mask_unfinished_episode must be a bool")
+
         return cls(
             gateway_manager=gateway_manager,
             runner_registry=runner_registry,
             reward_loop_worker_handles=reward_loop_worker_handles,
             processor=processor,
             rollout_config=config.actor_rollout_ref.rollout,
+            log_dir=log_dir,
+            mask_unfinished_episode=mask_unfinished_episode,
         )
+
+    def _build_session_sampling_params(
+        self,
+        *,
+        partition_id: str,
+        sample_fields: dict[str, object],
+    ) -> dict[str, object]:
+        """Build trusted per-session sampling defaults using VERL rollout semantics."""
+        config = self._rollout_config
+        sampling_params: dict[str, object] = {
+            "temperature": config.temperature,
+            "top_p": config.top_p,
+            "top_k": config.top_k,
+            "repetition_penalty": 1.0,
+            "logprobs": config.calculate_log_probs,
+        }
+        if partition_id == "val":
+            sampling_params.update(
+                temperature=config.val_kwargs.temperature,
+                top_p=config.val_kwargs.top_p,
+                top_k=config.val_kwargs.top_k,
+            )
+        elif "__do_sample__" in sample_fields and not bool(sample_fields["__do_sample__"]):
+            sampling_params.update(temperature=0, top_p=1.0, top_k=-1)
+        return sampling_params
 
     async def generate_sequences(self, prompts: TensorDict) -> None:
         """Run rollout-manager generation and write outputs into TransferQueue."""
         if self._rollout_config is None:
             raise RuntimeError("OpenAICompatibleAgentFramework requires rollout_config for generate_sequences")
 
+        is_validate = bool(tu.get(prompts, "validate", False))
+        partition_id = "val" if is_validate else "train"
         global_steps = tu.get(prompts, "global_steps")
-        if global_steps is None:
-            raise ValueError("OpenAICompatibleAgentFramework requires prompts['global_steps']")
+        if global_steps is None and not is_validate:
+            raise ValueError("OpenAICompatibleAgentFramework requires prompts['global_steps'] for training")
 
-        partition_id = "val" if "validate" in prompts.keys() else "train"
         if partition_id == "val":
             val_kwargs = self._rollout_config.get("val_kwargs", {})
             num_sessions = int(val_kwargs.get("n"))
@@ -277,11 +410,13 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         )
         logger.info(
             "generate_sequences summary: num_input_prompts=%s num_success_sessions=%s "
-            "num_failed_sessions=%s num_success_outputs=%s num_failed_uids=%s failure_reasons=%s",
+            "num_failed_sessions=%s num_success_outputs=%s num_unfinished_episodes=%s "
+            "num_failed_uids=%s failure_reasons=%s",
             stats["num_input_prompts"],
             stats["num_success_sessions"],
             stats["num_failed_sessions"],
             stats["num_success_outputs"],
+            stats["num_unfinished_episodes"],
             stats["num_failed_uids"],
             stats["failure_reasons"][:3],
         )
@@ -296,7 +431,7 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         self,
         prompts: TensorDict,
         *,
-        global_steps: int,
+        global_steps: int | None,
         partition_id: str,
         num_sessions: int = 1,
     ) -> dict:
@@ -326,6 +461,7 @@ class OpenAICompatibleAgentFramework(AgentFramework):
             "num_success_sessions": 0,
             "num_failed_sessions": 0,
             "num_success_outputs": 0,
+            "num_unfinished_episodes": 0,
             "num_failed_uids": 0,
             "failure_reasons": failure_reasons,
         }
@@ -342,6 +478,7 @@ class OpenAICompatibleAgentFramework(AgentFramework):
             stats["num_success_sessions"] += outcome["num_success_sessions"]
             stats["num_failed_sessions"] += outcome["num_failed_sessions"]
             stats["num_success_outputs"] += outcome["num_success_outputs"]
+            stats["num_unfinished_episodes"] += outcome["num_unfinished_episodes"]
             stats["num_failed_uids"] += outcome["num_failed_uids"]
             failure_reasons.extend(outcome["failure_reasons"])
         return stats
@@ -351,7 +488,7 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         *,
         sample_fields: dict[str, object],
         sample_index: int,
-        global_steps: int,
+        global_steps: int | None,
         partition_id: str,
         num_sessions: int,
     ) -> dict:
@@ -359,6 +496,10 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         if uid is None:
             raise ValueError("OpenAICompatibleAgentFramework requires prompts['uid'] for TransferQueue output")
         uid = str(uid)
+        sampling_params = self._build_session_sampling_params(
+            partition_id=partition_id,
+            sample_fields=sample_fields,
+        )
 
         # Prompt layer: rollout.n sessions race independently for the same uid.
         # Successful sessions are written to TQ; failed sessions only affect this uid's stats.
@@ -367,6 +508,8 @@ class OpenAICompatibleAgentFramework(AgentFramework):
                 sample_fields=sample_fields,
                 sample_index=sample_index,
                 session_index=session_index,
+                global_steps=global_steps,
+                sampling_params=sampling_params,
             )
             for session_index in range(num_sessions)
         ]
@@ -375,6 +518,7 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         success_sessions = 0
         failed_sessions = 0
         success_outputs = 0
+        unfinished_episodes = 0
         failure_reasons: list[str] = []
         for session_index, outcome in enumerate(outcomes):
             if isinstance(outcome, Exception):
@@ -392,16 +536,26 @@ class OpenAICompatibleAgentFramework(AgentFramework):
                 failure_reasons.append(f"empty trajectories for uid={uid} session_index={session_index}")
                 continue
 
-            success_sessions += 1
-            await self._write_session_trajectories_to_tq(
-                uid=uid,
-                session_index=session_index,
-                trajectories=trajectories,
-                sample_fields=session_sample_fields,
-                global_steps=global_steps,
-                partition_id=partition_id,
-            )
-            success_outputs += len(trajectories)
+            try:
+                await self._write_session_trajectories_to_tq(
+                    uid=uid,
+                    session_index=session_index,
+                    trajectories=trajectories,
+                    sample_fields=session_sample_fields,
+                    global_steps=global_steps,
+                    partition_id=partition_id,
+                )
+            except Exception as e:
+                logger.exception(f"TQ write failed for uid={uid} session={session_index}: {e}")
+                failed_sessions += 1
+                failure_reasons.append(f"TQ write error: {e}")
+            else:
+                success_sessions += 1
+                success_outputs += len(trajectories)
+                # One session is one episode; its trajectories all carry the same
+                # session-level completion flag, so this counts episodes, not tokens.
+                if any(traj.reward_info.get("finished") is False for traj in trajectories):
+                    unfinished_episodes += 1
 
         if success_sessions > 0:
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "finished"})
@@ -414,6 +568,7 @@ class OpenAICompatibleAgentFramework(AgentFramework):
             "num_success_sessions": success_sessions,
             "num_failed_sessions": failed_sessions,
             "num_success_outputs": success_outputs,
+            "num_unfinished_episodes": unfinished_episodes,
             "num_failed_uids": failed_uids,
             "failure_reasons": failure_reasons,
         }
@@ -424,6 +579,8 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         sample_fields: dict[str, object],
         sample_index: int,
         session_index: int,
+        global_steps: int | None,
+        sampling_params: dict[str, object],
     ) -> tuple[list[Trajectory], dict[str, object]]:
         # Lazy-init semaphores on first use and rebind if the running loop
         # changed: asyncio.Semaphore binds to the loop at construction, but
@@ -453,8 +610,10 @@ class OpenAICompatibleAgentFramework(AgentFramework):
                 sample_fields=sample_fields,
                 sample_index=sample_index,
                 session_index=session_index,
+                global_steps=global_steps,
                 runner_name=runner_name,
                 runner_config=runner_config,
+                sampling_params=sampling_params,
             )
 
         runner_semaphore = self._runner_semaphores.get(runner_name)
@@ -467,8 +626,10 @@ class OpenAICompatibleAgentFramework(AgentFramework):
                 sample_fields=sample_fields,
                 sample_index=sample_index,
                 session_index=session_index,
+                global_steps=global_steps,
                 runner_name=runner_name,
                 runner_config=runner_config,
+                sampling_params=sampling_params,
             )
 
     async def _run_session(
@@ -477,56 +638,193 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         sample_fields: dict[str, object],
         sample_index: int,
         session_index: int,
+        global_steps: int | None,
         runner_name: str,
         runner_config: _RunnerConfig,
+        sampling_params: dict[str, object],
     ) -> tuple[list[Trajectory], dict[str, object]]:
         """Run one gateway session lifecycle and return finalized trajectories."""
-        session_id = f"session-{sample_index}-{session_index}-{uuid4().hex}"
+        session_id = f"session-sample-{sample_index}-rollout-{session_index}-{uuid4().hex}"
+        if self._log_dir:
+            log_root = Path(self._log_dir)
+            run_dir = (log_root if global_steps is None else log_root / f"step_{int(global_steps)}") / session_id
+            framework_log = LogContext(session_id, str(run_dir / "framework.log"))
+            task_log = LogContext(session_id, str(run_dir / "task.log"))
+            parent_log = framework_log if runner_config.dispatch_mode == "ray_task" else task_log
+        else:
+            run_dir = None
+            framework_log = None
+            task_log = None
+            parent_log = None
+
         raw_prompt = sample_fields["raw_prompt"]
         tools_kwargs = sample_fields.get("tools_kwargs")
-        session = await self.gateway_manager.create_session(session_id)
-        try:
-            if runner_config.dispatch_mode == "ray_task":
-                # Ray workers run only the runner. Gateway token truth,
-                # finalization, reward scoring, and TQ writes stay in parent.
-                object_ref = _run_agent_runner_ray_task.remote(
-                    runner_fqn=runner_config.runner_fqn,
-                    runner_kwargs=runner_config.runner_kwargs,
-                    raw_prompt=raw_prompt,
-                    session=session,
-                    sample_index=sample_index,
-                    tools_kwargs=tools_kwargs,
-                )
-                await object_ref
-            else:
-                runner = self._inline_runners[runner_name]
-                await runner(
-                    raw_prompt=raw_prompt,
-                    session=session,
-                    sample_index=sample_index,
-                    **({"tools_kwargs": tools_kwargs} if tools_kwargs is not None else {}),
-                )
-            session_trajectories = await self.gateway_manager.finalize_session(session_id)
-        except Exception:
-            await self.gateway_manager.abort_session(session_id)
-            raise
-
-        # Score the session's trajectories immediately after finalization,
-        # consistent with VERL's per-sample reward path.
-        if not self.reward_loop_worker_handles or not session_trajectories:
-            return session_trajectories, sample_fields
-
-        annotations = await self._score_trajectories(session_trajectories, sample_fields)
-        scored_trajectories = []
-        for traj, (score, extra) in zip(session_trajectories, annotations, strict=True):
-            scored_trajectories.append(
-                replace(
-                    traj,
-                    reward_score=score,
-                    extra_fields={**traj.extra_fields, "reward_extra_info": extra},
-                )
+        async with _log_scope(parent_log):
+            session = await self.gateway_manager.create_session(
+                session_id,
+                sampling_params=dict(sampling_params),
             )
-        return scored_trajectories, sample_fields
+            logger.info(
+                "session %s start: runner=%s sample_index=%s session_index=%s global_steps=%s",
+                session_id,
+                runner_name,
+                sample_index,
+                session_index,
+                global_steps,
+            )
+            try:
+                if runner_config.dispatch_mode == "ray_task":
+                    # Ray workers run only the runner. Gateway token truth,
+                    # finalization, reward scoring, and TQ writes stay in parent.
+                    object_ref = _run_agent_runner_ray_task.remote(
+                        runner_fqn=runner_config.runner_fqn,
+                        runner_kwargs=runner_config.runner_kwargs,
+                        raw_prompt=raw_prompt,
+                        session=session,
+                        sample_index=sample_index,
+                        tools_kwargs=tools_kwargs,
+                        log_context=task_log,
+                    )
+                    await object_ref
+                else:
+                    runner = self._inline_runners[runner_name]
+                    await runner(
+                        raw_prompt=raw_prompt,
+                        session=session,
+                        sample_index=sample_index,
+                        **({"tools_kwargs": tools_kwargs} if tools_kwargs is not None else {}),
+                    )
+                session_trajectories = await self.gateway_manager.finalize_session(session_id)
+                session_trajectories = _select_session_trajectories(
+                    session_id,
+                    session_trajectories,
+                    runner_config.trajectory_selection,
+                )
+            except Exception:
+                logger.exception("session %s failed (runner=%s); aborting session", session_id, runner_name)
+                await self.gateway_manager.abort_session(session_id)
+                raise
+
+            if not session_trajectories:
+                return session_trajectories, sample_fields
+
+            # Prefer the reward the runner posted to the session (report_reward=True);
+            # otherwise defer to the RewardLoopWorker (if any), else rm_scores stays 0.
+            annotations = self._score_from_reward_info(session_trajectories)
+            reward_source = "reward_info" if annotations is not None else None
+            if annotations is None and self.reward_loop_worker_handles:
+                annotations = await self._score_trajectories(session_trajectories, sample_fields)
+                reward_source = "reward_loop_worker"
+
+            if annotations is None:
+                logger.warning("session %s: no reward available; rm_scores=0 for this sample", session_id)
+                result_trajectories = session_trajectories
+            else:
+                logger.info("session %s: scored via %s", session_id, reward_source)
+                result_trajectories = [
+                    replace(
+                        traj,
+                        reward_score=score,
+                        extra_fields={**traj.extra_fields, "reward_extra_info": extra},
+                    )
+                    for traj, (score, extra) in zip(session_trajectories, annotations, strict=True)
+                ]
+
+            self._log_trajectory_summary(session_id, result_trajectories)
+            if run_dir is not None:
+                await asyncio.to_thread(self._dump_trajectories, run_dir, session_id, result_trajectories)
+            return result_trajectories, sample_fields
+
+    def _log_trajectory_summary(self, session_id: str, trajectories: list[Trajectory]) -> None:
+        """Log a per-session trajectory summary -- the info the task layer can't emit,
+        since trajectories exist only after the session finalizes."""
+        lines = [f"session {session_id}: {len(trajectories)} trajectory(ies)"]
+        for i, traj in enumerate(trajectories):
+            model_tokens = sum(traj.response_mask) if traj.response_mask else 0
+            finished = traj.reward_info.get("finished")
+            reason = (traj.extra_fields or {}).get("materialization_reason")
+            lines.append(
+                f"  [{i}] turns={traj.num_turns} prompt_tokens={len(traj.prompt_ids)} "
+                f"response_tokens={len(traj.response_ids)} model_tokens={model_tokens} "
+                f"finished={finished} "
+                f"logprobs={'yes' if traj.response_logprobs else 'no'} "
+                f"experts={'yes' if traj.routed_experts is not None else 'no'} "
+                f"reward_score={traj.reward_score} reward_info={traj.reward_info or {}}"
+                + (f" materialization_reason={reason}" if reason else "")
+            )
+        logger.info("\n".join(lines))
+
+    def _dump_trajectories(self, run_dir: Path, session_id: str, trajectories: list[Trajectory]) -> None:
+        """Persist finalized trajectories next to ``task.log``.
+
+        Split by cost: a small human-readable summary (reward, turns, lengths) is written
+        to ``trajectory.json``; the bulky per-token arrays (ids / mask / logprobs) go to a
+        compressed ``trajectory.npz``. The arrays serialize at C speed and compress well
+        (token ids repeat, the mask is runs of 0/1), so this is far smaller and faster than
+        the old indented-JSON dump -- which matters most on a network / HDFS log_dir.
+
+        Runs off the event loop (caller wraps this in ``asyncio.to_thread``) and is
+        best-effort: an IO / serialization error is logged but never aborts the rollout.
+        """
+        try:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            meta = {
+                "session_id": session_id,
+                "num_trajectories": len(trajectories),
+                "trajectories": [self._trajectory_meta(traj) for traj in trajectories],
+            }
+            (run_dir / "trajectory.json").write_text(
+                json.dumps(meta, ensure_ascii=False, separators=(",", ":"), default=_json_default),
+                encoding="utf-8",
+            )
+            arrays: dict[str, np.ndarray] = {}
+            for i, traj in enumerate(trajectories):
+                arrays[f"traj{i}_prompt_ids"] = np.asarray(traj.prompt_ids, dtype=np.int32)
+                arrays[f"traj{i}_response_ids"] = np.asarray(traj.response_ids, dtype=np.int32)
+                arrays[f"traj{i}_response_mask"] = np.asarray(traj.response_mask, dtype=np.int8)
+                if traj.response_logprobs is not None:
+                    arrays[f"traj{i}_response_logprobs"] = np.asarray(traj.response_logprobs, dtype=np.float32)
+
+            buf = io.BytesIO()
+            np.savez_compressed(buf, **arrays)
+            (run_dir / "trajectory.npz").write_bytes(buf.getvalue())
+        except Exception:
+            logger.exception("session %s: failed to write trajectory dump under %s", session_id, run_dir)
+
+    def _trajectory_meta(self, traj: Trajectory) -> dict[str, object]:
+        """Small, human-readable per-trajectory summary; the token arrays live in the npz."""
+        extra = traj.extra_fields or {}
+        return {
+            "num_turns": traj.num_turns,
+            "finished": traj.reward_info.get("finished"),
+            "reward_score": traj.reward_score,
+            "reward_info": traj.reward_info or {},
+            "reward_extra_info": extra.get("reward_extra_info"),
+            "materialization_reason": extra.get("materialization_reason"),
+            "prompt_len": len(traj.prompt_ids),
+            "response_len": len(traj.response_ids),
+            "model_token_count": sum(traj.response_mask) if traj.response_mask else 0,
+            "has_routed_experts": traj.routed_experts is not None,
+            "has_logprobs": traj.response_logprobs is not None,
+        }
+
+    def _score_from_reward_info(
+        self, session_trajectories: list[Trajectory]
+    ) -> list[tuple[float, dict[str, object]]] | None:
+        """Score from the reward the runner posted to the session, if any.
+
+        reward_score = the posted ``reward``; anything else posted (e.g. ``acc``)
+        rides along as reward_extra_info. ``finished`` is dropped instead: the
+        framework consumes it directly as a completion fact, so it is not a reward
+        metric. See ``task_runner._post_reward_info`` for what's posted.
+        """
+        reward_info = dict(session_trajectories[-1].reward_info or {})
+        reward = reward_info.pop("reward", None)
+        reward_info.pop("finished", None)
+        if reward is None:
+            return None
+        # Each trajectory needs its own dict: downstream code merges into it.
+        return [(float(reward), dict(reward_info)) for _ in session_trajectories]
 
     async def _score_trajectories(
         self,
@@ -561,8 +859,9 @@ class OpenAICompatibleAgentFramework(AgentFramework):
                 f"RewardLoopWorker result missing 'reward_score' key or invalid for uid={sample_fields.get('uid')}"
             )
         score = float(result["reward_score"])
-        extra = dict(result.get("reward_extra_info") or {})
-        return [(score, extra)] * len(session_trajectories)
+        extra = result.get("reward_extra_info") or {}
+        # Each trajectory needs its own dict: downstream code merges into it.
+        return [(score, dict(extra)) for _ in session_trajectories]
 
     def _extract_sample_fields(self, *, prompts: TensorDict, sample_index: int) -> dict[str, object]:
         sample_fields = {}
@@ -583,7 +882,7 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         session_index: int,
         trajectories: list[Trajectory],
         sample_fields: dict[str, object],
-        global_steps: int,
+        global_steps: int | None,
         partition_id: str,
     ) -> None:
         keys = []
@@ -614,12 +913,20 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         trajectory: Trajectory,
         sample_fields: dict[str, object],
         session_index: int,
-        global_steps: int,
+        global_steps: int | None,
         uid: str,
     ) -> tuple[dict[str, object], dict[str, object]]:
         prompts = torch.tensor(trajectory.prompt_ids, dtype=torch.long)
         responses = torch.tensor(trajectory.response_ids, dtype=torch.long)
-        response_mask = torch.tensor(trajectory.response_mask, dtype=torch.long)
+        source_response_mask = torch.tensor(trajectory.response_mask, dtype=torch.long)
+        finished = trajectory.reward_info.get("finished")
+        if finished is not None and type(finished) is not bool:
+            raise ValueError("reward_info.finished must be a bool or null")
+        response_mask = (
+            torch.zeros_like(source_response_mask)
+            if self._mask_unfinished_episode and finished is False
+            else source_response_mask
+        )
         input_ids = torch.cat([prompts, responses], dim=0)
         attention_mask = torch.ones_like(input_ids, dtype=torch.long)
         multi_modal_inputs = compute_multi_modal_inputs(
@@ -640,8 +947,6 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         field: dict[str, object] = {
             "prompts": prompts,
             "responses": responses,
-            "response_mask": response_mask,
-            "loss_mask": response_mask,
             "input_ids": input_ids,
             "attention_mask": attention_mask,
             "position_ids": position_ids,
@@ -649,21 +954,21 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         }
         if trajectory.response_logprobs is not None:
             field["rollout_log_probs"] = torch.tensor(trajectory.response_logprobs, dtype=torch.float32)
-        else:
-            field["rollout_log_probs"] = torch.zeros_like(responses, dtype=torch.float32)
         if trajectory.routed_experts is not None:
-            field["routed_experts"] = (
-                torch.from_numpy(trajectory.routed_experts.copy())
-                if hasattr(trajectory.routed_experts, "copy")
-                and not isinstance(trajectory.routed_experts, torch.Tensor)
-                else trajectory.routed_experts
-            )
+            aligned_experts = _align_routed_experts(trajectory.routed_experts, input_ids.size(0))
+            if aligned_experts is not None:
+                field["routed_experts"] = aligned_experts
         rm_scores = torch.zeros_like(responses, dtype=torch.float32)
         if trajectory.reward_score is not None and responses.numel() > 0:
             rm_scores[-1] = float(trajectory.reward_score)
         field["rm_scores"] = rm_scores
 
-        field.update(trajectory.extra_fields)
+        extra_fields = dict(trajectory.extra_fields)
+        extra_fields.pop("materialization_reason", None)
+        field.update(extra_fields)
+        # Framework-owned masks must win over same-named Gateway extra fields.
+        field["response_mask"] = response_mask
+        field["loss_mask"] = response_mask
         field.pop("multi_modal_data", None)
         for key in ("uid", "raw_prompt", "data_source", "reward_model", "extra_info", "tools_kwargs", "agent_name"):
             if key in sample_fields:
@@ -674,15 +979,23 @@ class OpenAICompatibleAgentFramework(AgentFramework):
 
         prompt_len = prompts.size(0)
         response_len = responses.size(0)
+
+        # The gateway reports the weight versions a trajectory spanned. Fall back to
+        # the dataloader step only when absent (backends that report no version):
+        # the trainer casts these tags with dtype=int, so None must not reach it.
+        min_global_steps = trajectory.extra_fields.get("min_global_steps", global_steps)
+        max_global_steps = trajectory.extra_fields.get("max_global_steps", global_steps)
         tag = {
             "global_steps": global_steps,
+            "min_global_steps": global_steps if min_global_steps is None else min_global_steps,
+            "max_global_steps": global_steps if max_global_steps is None else max_global_steps,
             "status": "success",
             "prompt_len": prompt_len,
             "response_len": response_len,
             "seq_len": prompt_len + response_len,
             "uid": uid,
         }
-        finish_reason = trajectory.extra_fields.get("finish_reason")
-        if finish_reason is not None:
-            tag["finish_reason"] = finish_reason
+        materialization_reason = trajectory.extra_fields.get("materialization_reason")
+        if materialization_reason is not None:
+            tag["materialization_reason"] = materialization_reason
         return field, tag

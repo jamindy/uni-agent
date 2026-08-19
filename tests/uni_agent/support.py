@@ -1,12 +1,21 @@
 import asyncio
 import json
+import logging
 
 import torch
 
 from verl.workers.rollout.replica import TokenOutput
 
 
+async def logging_runner(**kwargs):
+    logging.getLogger("test.runner").info("runner task log")
+
+
 class FakeTokenizer:
+    # The fake template terminates each message with a newline and has no
+    # additional turn separator after that close token.
+    eos_token_id = ord("\n")
+
     def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=True, tools=None, **kwargs):
         parts = []
         for message in messages:
@@ -344,18 +353,13 @@ class SequencedBackend:
         )
 
 
-class RejectConcurrentSessionBackend:
+class RecordingConcurrentBackend:
     def __init__(self, responses, delay: float = 0.05):
         self._responses = list(responses)
         self._delay = delay
-        self._active_request_ids: set[str] = set()
         self.call_windows = []
 
     async def generate(self, request_id, *, prompt_ids, sampling_params, image_data=None, video_data=None):
-        if request_id in self._active_request_ids:
-            raise RuntimeError(f"concurrent request for session {request_id}")
-
-        self._active_request_ids.add(request_id)
         started_at = asyncio.get_running_loop().time()
         try:
             await asyncio.sleep(self._delay)
@@ -369,4 +373,3 @@ class RejectConcurrentSessionBackend:
         finally:
             finished_at = asyncio.get_running_loop().time()
             self.call_windows.append((request_id, started_at, finished_at))
-            self._active_request_ids.remove(request_id)
