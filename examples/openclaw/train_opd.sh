@@ -28,10 +28,10 @@ EXP_NAME=${EXP_NAME:-"openclaw-opd"}
 CKPTS_DIR=${CKPTS_DIR:-"/path/outputs/checkpoints/openclaw/${EXP_NAME}"}
 NNODES=${NNODES:-1}
 
-# -------- rl proxy knobs (read by the rollouter from env) --------
-export OPENCLAW_RL_HOST=${OPENCLAW_RL_HOST:-"0.0.0.0"}
-export OPENCLAW_RL_PORT=${OPENCLAW_RL_PORT:-30000}
-export OPENCLAW_RL_API_KEY=${OPENCLAW_RL_API_KEY:-""}
+# -------- rl proxy knobs (hydra: actor_rollout_ref.rollout.custom.online_rl.*) --------
+OPENCLAW_RL_HOST=${OPENCLAW_RL_HOST:-"0.0.0.0"}
+OPENCLAW_RL_PORT=${OPENCLAW_RL_PORT:-30000}
+OPENCLAW_RL_API_KEY=${OPENCLAW_RL_API_KEY:-""}
 
 # -------- sizes / judge+teacher / sampling --------
 MAX_PROMPT_LEN=${MAX_PROMPT_LEN:-4096}
@@ -62,8 +62,11 @@ if (( DISTILL_TOPK > 0 )); then
   )
 fi
 
-python3 -m uni_agent.openclaw.opd.train_entry \
+python3 -m uni_agent.online_rl.adapters.openclaw.opd.train_entry \
   actor_rollout_ref.model.path="${MODEL_PATH}" \
+  actor_rollout_ref.rollout.custom.online_rl.host="${OPENCLAW_RL_HOST}" \
+  actor_rollout_ref.rollout.custom.online_rl.port=${OPENCLAW_RL_PORT} \
+  actor_rollout_ref.rollout.custom.online_rl.api_key="${OPENCLAW_RL_API_KEY}" \
   actor_rollout_ref.rollout.prompt_length=${MAX_PROMPT_LEN} \
   actor_rollout_ref.rollout.response_length=${MAX_RESPONSE_LEN} \
   actor_rollout_ref.rollout.gpu_memory_utilization=${ROLLOUT_GPU_MEMORY_UTILIZATION} \

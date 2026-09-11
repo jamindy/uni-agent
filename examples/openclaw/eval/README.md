@@ -136,7 +136,7 @@ bash examples/openclaw/eval/run_openclaw_rl_eval_4gpu.sh
 
 The script performs the complete evaluation flow:
 
-1. Cleans up stale `uni_agent.openclaw.rl.train_entry`, `vllm serve`, and Ray processes.
+1. Cleans up stale `uni_agent.online_rl.adapters.openclaw.prm.train_entry`, `vllm serve`, and Ray processes.
 2. Starts the RL service on GPU 0,1,2 by running `examples/openclaw/train_rl.sh`.
 3. Waits for `http://127.0.0.1:30000/healthz` to become ready.
 4. Starts the user LLM on GPU 3 by running `examples/openclaw/eval/launch_user_llm.sh`.

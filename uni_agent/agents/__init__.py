@@ -14,6 +14,9 @@ live in an :class:`AgentConfig` subclass; a task picks one by setting
 Concrete agents under ``agents/<name>/`` register themselves and are imported
 *lazily* by :func:`build_agent` (see ``AGENT_MODULES``), so importing this
 package never forces an agent's optional deps to be installed.
+
+Client-driven online RL adapters (e.g. OpenClaw) live under
+``uni_agent.online_rl.adapters``, not here.
 """
 
 from __future__ import annotations

@@ -1,0 +1,23 @@
+# Shared base config for OpenClaw fully_async training.
+# Primary configs (openclaw_rl / opd / combine) must include
+# pkg://uni_agent.online_rl.config on hydra.searchpath.
+# Adapter FQNs live on actor_rollout_ref.rollout.custom.online_rl.
+
+defaults:
+  - online_rl_base
+  - _self_
+
+actor_rollout_ref:
+  rollout:
+    custom:
+      online_rl:
+        protocol_class: uni_agent.online_rl.adapters.openclaw.protocol.OpenClawClientProtocol
+        scorer_class: uni_agent.online_rl.adapters.openclaw.scorers.OpenClawPRMScorer
+        proxy_class: uni_agent.online_rl.adapters.openclaw.prm.server.OpenClawRLServer
+        rollouter_class: uni_agent.online_rl.adapters.openclaw.prm.rollouter.OpenClawRLRollouter
+        metrics_prefix: openclaw/rl
+
+ray_kwargs:
+  ray_init:
+    runtime_env:
+      worker_process_setup_hook: uni_agent.online_rl.adapters.openclaw.losses.ensure_registered

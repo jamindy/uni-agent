@@ -211,14 +211,30 @@ class AgentEndpoint:
     def reset_session(self, session_id: str) -> None:
         self._histories.pop(session_id, None)
 
-    def send(self, session_id: str, user_message: str, max_retries: int = 3) -> str:
+    def send(
+        self,
+        session_id: str,
+        user_message: str,
+        max_retries: int = 3,
+        *,
+        session_done: bool = False,
+    ) -> str:
         """Send one user turn to the agent and return the assistant reply text."""
         if self.mode == "openai":
             return self._send_openai(session_id, user_message, max_retries)
-        return self._send_gateway(session_id, user_message, max_retries)
+        return self._send_gateway(session_id, user_message, max_retries, session_done=session_done)
+
+    def end_session(self, session_id: str, max_retries: int = 3) -> None:
+        """Flush a gateway session so the last captured turn can be scored."""
+        if self.mode != "gateway":
+            return
+        self._post_path("/rl/end_session", {"session_id": session_id}, max_retries)
 
     def _post(self, payload: dict, max_retries: int) -> dict:
-        url = f"{self.base_url}/v1/chat/completions"
+        return self._post_path("/v1/chat/completions", payload, max_retries)
+
+    def _post_path(self, path: str, payload: dict, max_retries: int) -> dict:
+        url = f"{self.base_url}{path}"
         headers = {
             "Authorization": f"Bearer {self.token}",
             "Content-Type": "application/json",
@@ -227,6 +243,8 @@ class AgentEndpoint:
             try:
                 resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
                 resp.raise_for_status()
+                if not resp.content:
+                    return {}
                 return resp.json()
             except Exception as e:
                 if attempt < max_retries:
@@ -237,14 +255,25 @@ class AgentEndpoint:
                 else:
                     raise
 
-    def _send_gateway(self, session_id: str, user_message: str, max_retries: int) -> str:
+    def _send_gateway(
+        self,
+        session_id: str,
+        user_message: str,
+        max_retries: int,
+        *,
+        session_done: bool = False,
+    ) -> str:
         payload = {
             "model": self.model,
             "stream": False,
             "user": session_id,
+            "session_id": session_id,
+            "turn_type": "main",
             "messages": [{"role": "user", "content": user_message}],
             **get_agent_sampling(),
         }
+        if session_done:
+            payload["session_done"] = True
         out = self._post(payload, max_retries)
         return out["choices"][0]["message"]["content"]
 
@@ -350,6 +379,7 @@ def run_role_session(
 
         if done_sentinel in driver_msg:
             print(f"\n  Turn {turn + 1}: driver confirmed session {session_id} is done!")
+            endpoint.end_session(session_id, max_retries=max_retries)
             return True
 
         print(f"\n  {'=' * 56}")
@@ -383,4 +413,5 @@ def run_role_session(
         )
 
     print(f"\n  Reached max turns ({max_turns}) for session {session_id}.")
+    endpoint.end_session(session_id, max_retries=max_retries)
     return False

@@ -220,6 +220,7 @@ def openai_to_internal(
     if "capture_turn" in payload:
         capture_turn = bool(payload.get("capture_turn"))
     else:
+        # Back-compat for the OpenClaw adapter's historical capture flag name.
         capture_turn = bool(payload.get("openclaw_capture_turn", True))
 
     return {
